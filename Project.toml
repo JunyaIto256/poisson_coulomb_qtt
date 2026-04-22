@@ -1,7 +1,7 @@
 name = "QTTQFT"
 uuid = "e9cca493-5c0f-4f1e-9aa8-857369a10898"
-authors = ["ito23"]
 version = "0.1.0"
+authors = ["ito23"]
 
 [deps]
 FFTW = "7a1cc6ca-52ef-59f5-83cd-3a7055c09341"
@@ -11,6 +11,8 @@ QuadGK = "1fd47b50-473d-5c70-9696-f719f8f3bcdc"
 QuanticsGrids = "634c7f73-3e90-4749-a1bd-001b8efc642d"
 QuanticsTCI = "b11687fd-3a1c-4c41-97d0-998ab401d50e"
 TensorCrossInterpolation = "b261b2ec-6378-4871-b32e-9173bb050604"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [compat]
+Test = "1.11.0"
 julia = "1.10"
