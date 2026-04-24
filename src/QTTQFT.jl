@@ -9,7 +9,7 @@ import TensorCrossInterpolation as TCI
 using QuanticsTCI: quanticscrossinterpolate, quanticsfouriermpo
 import AlternatingCrossInterpolation as ACI
 
-export coulomb_qtt_pipeline, fft_solve, direct_integrate
+export coulomb_qtt_pipeline, fft_solve, direct_integrate, precompute_kernel, KernelCache
 
 """
     CoulombParams(; R, L, epsilon, tol, tci_maxiter, tci_nsearchglobalpivot)
@@ -43,13 +43,88 @@ function idx_to_x(m, L, dx)
 end
 
 """
-    coulomb_qtt_pipeline(phi_func, psi_func, params::CoulombParams)
+    KernelCache
+
+`phi`, `psi` に依存しない共有データのキャッシュ。
+- `tt_K`        : クーロンカーネル K(x) の QTT
+- `tt_K_hat`    : K の QFT
+- `fouriertt`   : 順方向 QFT の MPO
+- `afouriertt`  : 逆方向 QFT の MPO
+- `igrid`       : 量子数グリッド
+- `K_rank`      : K の TCI ランク列
+- `timings`     : キャッシュ構築の計時
+"""
+struct KernelCache
+    tt_K::TCI.TensorTrain
+    tt_K_hat::TCI.TensorTrain
+    fouriertt::Any
+    afouriertt::Any
+    igrid::QG.InherentDiscreteGrid{1}
+    K_rank::Vector{Int}
+    params::CoulombParams
+    timings::Dict{Symbol,Float64}
+end
+
+"""
+    precompute_kernel(params::CoulombParams) -> KernelCache
+
+`phi`, `psi` に依存しない K, K̂, QFT MPO を事前計算する。
+複数回パイプラインを回す際に使い回せる。
+"""
+function precompute_kernel(params::CoulombParams)
+    (; R, L, epsilon, tol, tci_maxiter, tci_nsearchglobalpivot) = params
+    N = 2^R
+    dx = L / N
+
+    tci_opts = (;
+        tolerance=tol,
+        maxiter=tci_maxiter,
+        nsearchglobalpivot=tci_nsearchglobalpivot,
+    )
+    igrid = QG.InherentDiscreteGrid{1}(R, 0)
+    timings = Dict{Symbol,Float64}()
+
+    local tt_K, K_rank
+    timings[:K_tci] = @elapsed begin
+        K_indexed(m) = begin
+            d = m < N ÷ 2 ? m * dx : (m - N) * dx
+            1.0 / sqrt(d^2 + epsilon^2)
+        end
+        qtt_K, K_rank, _ = quanticscrossinterpolate(
+            Float64, K_indexed, igrid; nrandominitpivot=20, tci_opts...)
+        tt_K = TCI.TensorTrain(qtt_K.tci)
+    end
+
+    local fouriertt, afouriertt
+    timings[:qft_mpo] = @elapsed begin
+        fouriertt = quanticsfouriermpo(R; sign=1.0, normalize=true)
+        afouriertt = quanticsfouriermpo(R; sign=-1.0, normalize=true)
+    end
+
+    local tt_K_hat
+    timings[:K_hat] = @elapsed begin
+        tt_K_hat = TCI.contract(fouriertt, tt_K; algorithm=:naive, tolerance=tol)
+        tt_K_hat *= 1 / sqrt(N)
+    end
+
+    timings[:total] = timings[:K_tci] + timings[:qft_mpo] + timings[:K_hat]
+
+    return KernelCache(tt_K, tt_K_hat, fouriertt, afouriertt, igrid,
+        K_rank, params, timings)
+end
+
+"""
+    coulomb_qtt_pipeline(phi_func, psi_func, params::CoulombParams; kernel_cache=nothing)
 
 QTT パイプラインでクーロンポテンシャル V(x) = ∫ phi(x')psi(x') / |x - x'|_ε dx' を計算する。
 
+`kernel_cache::KernelCache` を渡すと K, K̂, QFT MPO の事前計算結果を再利用する
+(同じ `params` で複数回実行する場合の高速化)。
+
 返り値: `CoulombResult`
 """
-function coulomb_qtt_pipeline(phi_func, psi_func, params::CoulombParams)
+function coulomb_qtt_pipeline(phi_func, psi_func, params::CoulombParams;
+    kernel_cache::Union{KernelCache,Nothing}=nothing)
     (; R, L, epsilon, tol, tci_maxiter, tci_nsearchglobalpivot) = params
     N = 2^R
     dx = L / N
@@ -63,7 +138,7 @@ function coulomb_qtt_pipeline(phi_func, psi_func, params::CoulombParams)
     # (同じ tol では ACI の局所最適化が TCI の大域的 pivoting より緩いため)
     aci_trunc = ACI.TruncationParameters(; tolerance=tol * 0.1)
 
-    igrid = QG.InherentDiscreteGrid{1}(R, 0)
+    igrid = kernel_cache === nothing ? QG.InherentDiscreteGrid{1}(R, 0) : kernel_cache.igrid
     ranks = Dict{Symbol,Vector{Int}}()
     timings = Dict{Symbol,Float64}()
 
@@ -83,24 +158,43 @@ function coulomb_qtt_pipeline(phi_func, psi_func, params::CoulombParams)
             *, [tt_phi, tt_psi]; truncationparameters=aci_trunc, initial_guess=tt_phi)
     end
 
-    # Step 3: K の QTT
-    timings[:step3] = @elapsed begin
-        K_indexed(m) = begin
-            d = m < N ÷ 2 ? m * dx : (m - N) * dx
-            1.0 / sqrt(d^2 + epsilon^2)
+    # Step 3: K の QTT (cache があれば再利用)
+    local tt_K
+    if kernel_cache === nothing
+        timings[:step3] = @elapsed begin
+            K_indexed(m) = begin
+                d = m < N ÷ 2 ? m * dx : (m - N) * dx
+                1.0 / sqrt(d^2 + epsilon^2)
+            end
+            qtt_K, ranks[:K], _ = quanticscrossinterpolate(
+                Float64, K_indexed, igrid; nrandominitpivot=20, tci_opts...)
+            tt_K = TCI.TensorTrain(qtt_K.tci)
         end
-        qtt_K, ranks[:K], _ = quanticscrossinterpolate(
-            Float64, K_indexed, igrid; nrandominitpivot=20, tci_opts...)
-        tt_K = TCI.TensorTrain(qtt_K.tci)
+    else
+        tt_K = kernel_cache.tt_K
+        ranks[:K] = kernel_cache.K_rank
+        timings[:step3] = 0.0
     end
 
-    # Step 4: QFT で rho, K をフーリエ変換
-    timings[:step4] = @elapsed begin
-        fouriertt = quanticsfouriermpo(R; sign=1.0, normalize=true)
-        tt_rho_hat = TCI.contract(fouriertt, tt_rho; algorithm=:naive, tolerance=tol)
-        tt_rho_hat *= 1 / sqrt(N)
-        tt_K_hat = TCI.contract(fouriertt, tt_K; algorithm=:naive, tolerance=tol)
-        tt_K_hat *= 1 / sqrt(N)
+    # Step 4: QFT で rho, K をフーリエ変換 (K̂ と fouriertt は cache があれば再利用)
+    local tt_rho_hat, tt_K_hat, fouriertt, afouriertt
+    if kernel_cache === nothing
+        timings[:step4] = @elapsed begin
+            fouriertt = quanticsfouriermpo(R; sign=1.0, normalize=true)
+            afouriertt = quanticsfouriermpo(R; sign=-1.0, normalize=true)
+            tt_rho_hat = TCI.contract(fouriertt, tt_rho; algorithm=:naive, tolerance=tol)
+            tt_rho_hat *= 1 / sqrt(N)
+            tt_K_hat = TCI.contract(fouriertt, tt_K; algorithm=:naive, tolerance=tol)
+            tt_K_hat *= 1 / sqrt(N)
+        end
+    else
+        fouriertt = kernel_cache.fouriertt
+        afouriertt = kernel_cache.afouriertt
+        tt_K_hat = kernel_cache.tt_K_hat
+        timings[:step4] = @elapsed begin
+            tt_rho_hat = TCI.contract(fouriertt, tt_rho; algorithm=:naive, tolerance=tol)
+            tt_rho_hat *= 1 / sqrt(N)
+        end
     end
 
     # Step 5: V_hat = rho_hat * K_hat (Hadamard積 via TCI再補間; ComplexF64)
@@ -116,7 +210,6 @@ function coulomb_qtt_pipeline(phi_func, psi_func, params::CoulombParams)
 
     # Step 6: 逆 QFT で V(x) を得る
     timings[:step6] = @elapsed begin
-        afouriertt = quanticsfouriermpo(R; sign=-1.0, normalize=true)
         tt_V = TCI.contract(reverse(afouriertt), tt_V_hat; algorithm=:naive, tolerance=tol)
         tt_V *= sqrt(N)
     end
