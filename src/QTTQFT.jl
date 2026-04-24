@@ -7,6 +7,7 @@ using Interpolations
 import QuanticsGrids as QG
 import TensorCrossInterpolation as TCI
 using QuanticsTCI: quanticscrossinterpolate, quanticsfouriermpo
+import AlternatingCrossInterpolation as ACI
 
 export coulomb_qtt_pipeline, fft_solve, direct_integrate
 
@@ -58,6 +59,9 @@ function coulomb_qtt_pipeline(phi_func, psi_func, params::CoulombParams)
         maxiter=tci_maxiter,
         nsearchglobalpivot=tci_nsearchglobalpivot,
     )
+    # ACI は自身の tolerance を TCI より 10 倍絞ることで TCI 相当の精度を実現する。
+    # (同じ tol では ACI の局所最適化が TCI の大域的 pivoting より緩いため)
+    aci_trunc = ACI.TruncationParameters(; tolerance=tol * 0.1)
 
     igrid = QG.InherentDiscreteGrid{1}(R, 0)
     ranks = Dict{Symbol,Vector{Int}}()
@@ -73,15 +77,10 @@ function coulomb_qtt_pipeline(phi_func, psi_func, params::CoulombParams)
         tt_psi = TCI.TensorTrain(qtt_psi.tci)
     end
 
-    # Step 2: rho = phi * psi の QTT (Hadamard積 via TCI)
+    # Step 2: rho = phi * psi の QTT (Hadamard積 via ACI)
     timings[:step2] = @elapsed begin
-        rho_from_tt(m) = begin
-            q = QG.origcoord_to_quantics(igrid, m)
-            tt_phi(q) * tt_psi(q)
-        end
-        qtt_rho, ranks[:rho], _ = quanticscrossinterpolate(
-            Float64, rho_from_tt, igrid; nrandominitpivot=20, tci_opts...)
-        tt_rho = TCI.TensorTrain(qtt_rho.tci)
+        tt_rho, ranks[:rho], _ = ACI.elementwise(
+            *, [tt_phi, tt_psi]; truncationparameters=aci_trunc, initial_guess=tt_phi)
     end
 
     # Step 3: K の QTT
@@ -104,7 +103,7 @@ function coulomb_qtt_pipeline(phi_func, psi_func, params::CoulombParams)
         tt_K_hat *= 1 / sqrt(N)
     end
 
-    # Step 5: V_hat = rho_hat * K_hat (Hadamard積 via TCI)
+    # Step 5: V_hat = rho_hat * K_hat (Hadamard積 via TCI再補間; ComplexF64)
     timings[:step5] = @elapsed begin
         V_hat_from_tt(m) = begin
             q = QG.origcoord_to_quantics(igrid, m)

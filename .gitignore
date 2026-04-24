@@ -1,1 +1,3 @@
 Manifest.toml
+.claude/
+settings.local.json
