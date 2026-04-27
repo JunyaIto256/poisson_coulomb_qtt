@@ -23,7 +23,7 @@ $
 を高速・高精度に計算するパイプラインを実装したものである．
 パイプラインの中核となる演算の一つが，*Hadamard 積*（要素ごとの積）である：
 $
-  rho(x) = phi(x) dot.circle psi(x), quad hat(V)(k) = hat(rho)(k) dot.circle hat(K)(k).
+  rho(x) = phi(x) dot.o psi(x), quad hat(V)(k) = hat(rho)(k) dot.o hat(K)(k).
 $
 従来の実装では，これらを TCI (Tensor Cross Interpolation) による再補間で求めていた．
 今回，Ritter (2026) が提案する ACI アルゴリズムを Step 2 に適用した．
@@ -49,7 +49,7 @@ $
 テンソルトレイン（TT / MPS）表現を用いた非線形 PDE ソルバー（Gross--Pitaevskii 方程式，Navier--Stokes 方程式など）では，
 非線形項の計算がボトルネックとなる．例えば Gross--Pitaevskii 方程式の非線形項
 $
-  |psi(bold(r))|^2 psi(bold(r)) = overline(psi)(bold(r)) dot.circle psi(bold(r)) dot.circle psi(bold(r))
+  |psi(bold(r))|^2 psi(bold(r)) = overline(psi)(bold(r)) dot.o psi(bold(r)) dot.o psi(bold(r))
 $
 は TT の Hadamard 積（要素ごとの積）に帰着され，この計算の効率化が強く求められていた．
 
@@ -171,7 +171,7 @@ $chi' approx O(chi^(4/3))$ 以下のとき，ACI は MPO-MPS 収縮より有利�
 == 主要な応用
 
 - *非線形 PDE の TT ソルバー*：Gross--Pitaevskii 方程式・Navier--Stokes 方程式の非線形項の高速計算
-- *量子化学積分*：電子密度 $rho = phi dot.circle psi$ やクーロンポテンシャル（本プロジェクトの用途）
+- *量子化学積分*：電子密度 $rho = phi dot.o psi$ やクーロンポテンシャル（本プロジェクトの用途）
 - *TT 形式で表現される任意のデータ解析*：TT 同士の要素積が必要な場面全般
 
 = ACI アルゴリズム
@@ -185,6 +185,33 @@ $
 $
 を満たす TT $Y$ を，指定誤差 $tau$ 以内で構築する問題を解く．
 Hadamard 積は $f(x^1, dots, x^N) = x^1 x^2 dots x^N$ の特殊ケースである．
+
+#figure(
+  align(center)[
+    #block(fill: luma(248), stroke: 0.5pt, inset: 1em, radius: 3pt)[
+      #raw(block: true,
+"入力 TT (n = 1, ..., N):
+
+  σ₁      σ₂      σ₃             σ_L
+  │       │       │               │
+o─[X¹₁]─[X¹₂]─[X¹₃]─ ... ─[X¹_L]─o  (X¹)
+
+  σ₁      σ₂      σ₃             σ_L
+  │       │       │               │
+o─[X²₁]─[X²₂]─[X²₃]─ ... ─[X²_L]─o  (X²)
+
+       ...                  ...
+
+出力 TT (y_σ = f(X¹_σ, ..., Xᴺ_σ) を満たす Y を構築):
+
+  σ₁      σ₂      σ₃             σ_L
+  │       │       │               │
+o─[Y₁ ]─[Y₂ ]─[Y₃ ]─ ... ─[Y_L ]─o  (Y)"
+      )
+    ]
+  ],
+  caption: [ACI の問題設定：$N$ 本の入力 TT $X^1, dots, X^N$ に要素ごとの演算 $f$ を適用して出力 TT $Y$ を構築する．○は境界（スカラー），横線は bond（virtual index，次元 $chi$），縦棒は physical index $sigma_ell$．]
+)
 
 == CI-canonical ゲージ
 
@@ -391,6 +418,46 @@ ACI pipeline          rel_err = 0.020078981936295304
 @test rel_err < 0.03  # R=10, tol=1e-6 での実際の精度は ~2%
 ```
 
+== 循環畳み込みの有効条件（ドメインサイズ $L$ の選択）
+
+QTT パイプラインは QFT ベースの*循環畳み込み*（周期 $L$，格子点数 $N = 2^R$）でクーロン積分を計算する：
+$
+  V(n) = sum_(m=0)^(N-1) rho(m) dot K((n-m) thin mod thin N).
+$
+カーネルの折り返し（周期境界による近道距離の使用）を防ぐには，サンプル評価点 $x_"eval"$ と電荷支持点 $x_"charge"$ の最大絶対値の和が $L/2$ を超えてはならない：
+$
+  max abs(x_"eval") + max abs(x_"charge") < L/2.
+$
+
+*問題の発覚*：`examples/equispaced_atoms_coulomb.jl` において，32 個の等間隔原子（$a = 1.5$，スパン $plus.minus 23.25$）を $L = 60$ でシミュレートしたところ，n_atoms=16, 32 の QTT 精度が急激に劣化した（x_sample $= plus.minus 25$，最大距離 $= 25 + 23.25 = 48.25 > L/2 = 30$）：
+
+#figure(
+  table(
+    columns: (auto, auto, auto),
+    align: (right, center, center),
+    stroke: 0.5pt,
+    table.header[*n_atoms*][*QTT rel.err $(L=60)$*][*QTT rel.err $(L=120)$*],
+    [1–4],  [$approx 3 times 10^(-5)$],   [$approx 6 times 10^(-5)$],
+    [8],    [$6.9 times 10^(-5)$],         [$5.3 times 10^(-5)$],
+    [*16*], [*$3.9 times 10^(-3)$*],   [$4.8 times 10^(-5)$],
+    [*32*], [*$3.3 times 10^(-2)$*],   [$4.6 times 10^(-5)$],
+  ),
+  caption: [等間隔原子系（$alpha=5$, $a=1.5$, x_sample $= plus.minus 25$）における QTT 相対誤差の $L$ 依存性．太字（n_atoms = 16, 32）は循環畳み込みの折り返し誤差による精度劣化を示す．$L=120$（$L/2 = 60 > 48.25$）で全ケース解消．]
+)
+
+$L = 120$ への変更（`CoulombParams` の 1 行修正）でn_atoms=16, 32 の誤差も $approx 5 times 10^(-5)$ に改善した．
+あわせて FFT グリッドも `N_fft=8192` に倍増し，解像度 $Delta x_"fft" approx 0.015$ を維持した．
+
+また，QTT ランクが n_atoms = 8, 16, 32 で max rank = 16 に飽和することも観測された：
+等間隔配置の規則性が QTT 圧縮効率を高め，原子数によらず $approx 5120$ パラメータで表現できることを示す．
+
+*推奨設定*：
+
+```julia
+# 条件: L > 2 × (|x_sample|_max + |x_atom|_max)
+params = QTTQFT.CoulombParams(R=20, L=120.0, ...)  # 32 原子（a=1.5）, x_sample=±25 の場合
+```
+
 = 変更ファイル一覧
 
 #figure(
@@ -403,14 +470,17 @@ ACI pipeline          rel_err = 0.020078981936295304
     [`Manifest.toml`], [パッケージ依存関係が自動更新],
     [`src/QTTQFT.jl`], [ACI の import，Step 2 を ACI に置換，tolerance 設定],
     [`test/runtests.jl`], [rel_err 閾値を 1% → 3% に修正],
+    [`examples/equispaced_atoms_coulomb.jl`], [等間隔 1D 原子（s 軌道）の QTT vs FFT 比較（新規）．循環畳み込み有効条件の確認を含む（$L=120$）],
   ),
   caption: [変更ファイル一覧]
 )
 
 = 今後の課題
 
-/ Step 5 の ACI 対応: `ComplexF64` TT に対する ACI の動作検証．ACI の pivot 探索が複素数の絶対値で正しく動作しているか確認が必要．実現すれば Step 5（$hat(rho) dot.circle hat(K)$）も O($chi^3$) 化できる．
+/ Step 5 の ACI 対応: `ComplexF64` TT に対する ACI の動作検証．ACI の pivot 探索が複素数の絶対値で正しく動作しているか確認が必要．実現すれば Step 5（$hat(rho) dot.o hat(K)$）も O($chi^3$) 化できる．
 
 / 大規模ベンチマーク: R=20（デフォルト設定）での ACI vs TCI 速度比較．論文では $chi approx 100$ で 100 倍の高速化が報告されており，電子密度ランクが大きいケースでの効果検証が必要．
 
 / `initial_guess` の自動選択: 現在は `tt_phi` を手動指定しているが，入力関数の support に応じて自動的に良い初期推定を生成する機構があるとよい．
+
+/ ドメインサイズ $L$ の自動選択: 循環畳み込みの有効条件（$L/2 > |x_("eval")|_max + |x_("charge")|_max$）を満たす $L$ を，電荷分布の support と評価点範囲から自動計算する仕組みがあると使いやすい．
